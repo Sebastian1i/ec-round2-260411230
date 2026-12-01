@@ -14,3 +14,15 @@ Release/
 *.bak
 *.swp
 *~
+
+# CMake build output
+build/
+
+# Compiled files
+*.elf
+*.hex
+*.bin
+*.map
+*.o
+*.a
+*.d
