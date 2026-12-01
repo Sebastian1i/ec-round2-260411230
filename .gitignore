@@ -1,0 +1,16 @@
+# STM32CubeIDE build output
+Debug/
+Release/
+
+# IDE workspace files
+.metadata/
+.settings/
+
+# Backup files
+*Backup/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
