@@ -18,11 +18,12 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include <math.h>
+#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "usbd_cdc_if.h"
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -46,6 +47,18 @@ I2C_HandleTypeDef hi2c1;
 TIM_HandleTypeDef htim2;
 
 /* USER CODE BEGIN PV */
+extern volatile uint8_t usb_rx_data[64];
+extern volatile uint16_t usb_rx_length;
+extern volatile uint8_t usb_rx_ready;
+// 上位机协议控制状态
+volatile uint8_t robot_mode = 0;
+volatile uint8_t emergency_stop = 0;
+volatile uint8_t command_timeout = 0;
+volatile uint8_t protocol_error = 0;
+volatile uint32_t last_heartbeat_tick = 0;
+volatile uint8_t heartbeat_received = 0;
+volatile uint8_t heartbeat_sequence = 0;
+
 volatile uint8_t mpu_found_addr = 0;
 volatile uint8_t mpu_who_am_i = 0;
 volatile uint8_t mpu_read_ok = 0;
@@ -70,6 +83,7 @@ volatile int16_t gyro_y_bias = 0;
 volatile int16_t gyro_z_bias = 0;
 
 volatile uint8_t gyro_calibration_ok = 0;
+volatile uint16_t gyro_calibration_count = 0;
 // MPU6050 静态倾角
 volatile float pitch_angle = 0.0f;
 volatile float roll_angle = 0.0f;
@@ -82,6 +96,12 @@ volatile uint8_t mpu_recovery_count = 0;
 volatile uint8_t mpu_safe_state = 0;
 volatile uint8_t mpu_communication_recovered = 0;
 volatile uint8_t mpu_motion_permit = 0;
+volatile uint8_t mpu_recovery_state = 0;
+// USB协议接收与解析状态
+volatile uint8_t protocol_frame_ready = 0;
+volatile uint8_t protocol_frame_type = 0;
+volatile uint8_t protocol_frame_length = 0;
+volatile uint8_t protocol_frame_payload[32] = {0};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -96,6 +116,179 @@ static void MX_I2C1_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+uint8_t MPU6050_Init(void)
+{
+    uint8_t addr_list[2] = {0x68, 0x69};
+    uint8_t data = 0;
+    uint8_t addr = 0;
+
+    // 清除旧的初始化状态
+    mpu_found_addr = 0;
+    mpu_who_am_i = 0;
+    mpu_read_ok = 0;
+    mpu_init_ok = 0;
+
+    // 第一步：搜索设备并检查身份
+    for (uint8_t i = 0; i < 2; i++)
+    {
+        addr = addr_list[i] << 1;
+
+        if (HAL_I2C_IsDeviceReady(&hi2c1, addr, 3, 100) == HAL_OK)
+        {
+            if (HAL_I2C_Mem_Read(&hi2c1, addr, 0x75,
+                                 I2C_MEMADD_SIZE_8BIT,
+                                 &data, 1, 100) == HAL_OK)
+            {
+                if (data == 0x68)
+                {
+                    mpu_found_addr = addr_list[i];
+                    mpu_who_am_i = data;
+                    mpu_read_ok = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (mpu_read_ok == 0)
+    {
+        return 0;
+    }
+
+    // 第二步：配置 MPU6050
+    data = 0x00;
+    if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
+                          0x6B, I2C_MEMADD_SIZE_8BIT,
+                          &data, 1, 100) != HAL_OK)
+        return 0;
+
+    HAL_Delay(100);
+
+    data = 0x03;
+    if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
+                          0x1A, I2C_MEMADD_SIZE_8BIT,
+                          &data, 1, 100) != HAL_OK)
+        return 0;
+
+    data = 0x09;
+    if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
+                          0x19, I2C_MEMADD_SIZE_8BIT,
+                          &data, 1, 100) != HAL_OK)
+        return 0;
+
+    data = 0x00;
+    if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
+                          0x1B, I2C_MEMADD_SIZE_8BIT,
+                          &data, 1, 100) != HAL_OK)
+        return 0;
+
+    if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
+                          0x1C, I2C_MEMADD_SIZE_8BIT,
+                          &data, 1, 100) != HAL_OK)
+        return 0;
+
+    // 第三步：读回寄存器，验证配置
+    if (HAL_I2C_Mem_Read(&hi2c1, mpu_found_addr << 1,
+                         0x6B, I2C_MEMADD_SIZE_8BIT,
+                         &data, 1, 100) != HAL_OK || data != 0x00)
+        return 0;
+
+    if (HAL_I2C_Mem_Read(&hi2c1, mpu_found_addr << 1,
+                         0x1A, I2C_MEMADD_SIZE_8BIT,
+                         &data, 1, 100) != HAL_OK || data != 0x03)
+        return 0;
+
+    if (HAL_I2C_Mem_Read(&hi2c1, mpu_found_addr << 1,
+                         0x19, I2C_MEMADD_SIZE_8BIT,
+                         &data, 1, 100) != HAL_OK || data != 0x09)
+        return 0;
+
+    if (HAL_I2C_Mem_Read(&hi2c1, mpu_found_addr << 1,
+                         0x1B, I2C_MEMADD_SIZE_8BIT,
+                         &data, 1, 100) != HAL_OK || data != 0x00)
+        return 0;
+
+    if (HAL_I2C_Mem_Read(&hi2c1, mpu_found_addr << 1,
+                         0x1C, I2C_MEMADD_SIZE_8BIT,
+                         &data, 1, 100) != HAL_OK || data != 0x00)
+        return 0;
+
+    mpu_init_ok = 1;
+    return 1;
+}
+// CRC8：多项式0x07，初始值0x00
+uint8_t Protocol_CRC8(uint8_t *data, uint16_t length)
+{
+    uint8_t crc = 0;
+
+    for (uint16_t i = 0; i < length; i++)
+    {
+        crc ^= data[i];
+
+        for (uint8_t j = 0; j < 8; j++)
+        {
+            if (crc & 0x80)
+                crc = (crc << 1) ^ 0x07;
+            else
+                crc <<= 1;
+        }
+    }
+
+    return crc;
+}
+
+// USB协议逐字节解析，支持跨USB数据包
+void Protocol_ParseByte(uint8_t byte)
+{
+    static uint8_t frame[36];
+    static uint8_t index = 0;
+    static uint8_t expected_length = 0;
+
+    if (index == 0)
+    {
+        if (byte == 0xA5)
+        {
+            frame[index++] = byte;
+        }
+        return;
+    }
+
+    frame[index++] = byte;
+
+    if (index == 3)
+    {
+        if (frame[2] > 32)
+        {
+            index = 0;
+            return;
+        }
+
+        expected_length = frame[2] + 4;
+    }
+
+    if (expected_length > 0 && index >= expected_length)
+    {
+    	uint8_t crc = Protocol_CRC8(&frame[0],
+    	                            expected_length - 1);
+
+        if (crc == frame[expected_length - 1] &&
+            protocol_frame_ready == 0)
+        {
+            protocol_frame_type = frame[1];
+            protocol_frame_length = frame[2];
+
+            for (uint8_t i = 0; i < frame[2]; i++)
+            {
+                protocol_frame_payload[i] = frame[3 + i];
+            }
+
+            protocol_frame_ready = 1;
+        }
+
+        index = 0;
+        expected_length = 0;
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -129,7 +322,7 @@ int main(void)
   MX_GPIO_Init();
   MX_TIM2_Init();
   MX_I2C1_Init();
-
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
 
@@ -137,85 +330,15 @@ int main(void)
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);*/
-  // MPU6050 WHO_AM_I 身份识别测试
-    uint8_t mpu_addr_list[2] = {0x68, 0x69};
-    uint8_t reg_addr = 0x75;
-    uint8_t data = 0;
-
-    for (uint8_t i = 0; i < 2; i++)
-    {
-        uint8_t addr = mpu_addr_list[i] << 1;
-
-        if (HAL_I2C_IsDeviceReady(&hi2c1, addr, 3, 100) == HAL_OK)
-        {
-            mpu_found_addr = mpu_addr_list[i];
-
-            if (HAL_I2C_Mem_Read(&hi2c1,
-                                 addr,
-                                 reg_addr,
-                                 I2C_MEMADD_SIZE_8BIT,
-                                 &data,
-                                 1,
-                                 100) == HAL_OK)
-            {
-                mpu_who_am_i = data;
-                mpu_read_ok = 1;
-            }
-
-            break;
-        }
-    }
-  // MPU6050 初始化
-  if (mpu_read_ok == 1)
-  {
-      uint8_t reg_value;
-
-      // 退出睡眠模式
-      reg_value = 0x00;
-      if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
-                            0x6B, I2C_MEMADD_SIZE_8BIT,
-                            &reg_value, 1, 100) == HAL_OK)
-      {
-          HAL_Delay(100);
-
-          // 数字低通滤波器
-          reg_value = 0x03;
-          if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
-                                0x1A, I2C_MEMADD_SIZE_8BIT,
-                                &reg_value, 1, 100) == HAL_OK)
-          {
-              // 采样率 100Hz
-              reg_value = 0x09;
-              if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
-                                    0x19, I2C_MEMADD_SIZE_8BIT,
-                                    &reg_value, 1, 100) == HAL_OK)
-              {
-                  // 陀螺仪 ±250°/s
-                  reg_value = 0x00;
-                  if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
-                                        0x1B, I2C_MEMADD_SIZE_8BIT,
-                                        &reg_value, 1, 100) == HAL_OK)
-                  {
-                      // 加速度计 ±2g
-                      reg_value = 0x00;
-                      if (HAL_I2C_Mem_Write(&hi2c1, mpu_found_addr << 1,
-                                            0x1C, I2C_MEMADD_SIZE_8BIT,
-                                            &reg_value, 1, 100) == HAL_OK)
-                      {
-                          mpu_init_ok = 1;
-                      }
-                  }
-              }
-          }
-      }
-  }
-  // MPU6050 启动初始化失败：立即进入安全状态
+  // MPU6050 上电初始化与自检
+  MPU6050_Init();
   if (mpu_init_ok == 0)
   {
       mpu_fault = 1;
       mpu_safe_state = 1;
       mpu_data_ready = 0;
       mpu_motion_permit = 0;
+      mpu_recovery_state = 2;
 
       // 确保四路PWM均停止
       HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
@@ -232,73 +355,230 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  // MPU6050 陀螺仪上电自动零偏校准
-	  if (gyro_calibration_ok == 0 && mpu_init_ok == 1)
+	  // USB CDC接收数据，逐字节送入协议解析器
+	  if (usb_rx_ready == 1)
 	  {
+	      uint8_t rx_temp[64];
+	      uint16_t rx_len = usb_rx_length;
+
+	      if (rx_len > 64)
+	          rx_len = 64;
+
+	      // 先复制接收缓存
+	      for (uint16_t i = 0; i < rx_len; i++)
+	      {
+	          rx_temp[i] = usb_rx_data[i];
+	      }
+
+	      // 释放接收缓存
+	      usb_rx_ready = 0;
+
+	      // 逐字节解析，支持跨USB包的帧
+	      for (uint16_t i = 0; i < rx_len; i++)
+	      {
+	          Protocol_ParseByte(rx_temp[i]);
+	      }
+	      // 处理已经通过CRC校验的完整协议帧
+	      if (protocol_frame_ready == 1)
+	      {
+	          uint8_t type = protocol_frame_type;
+	          uint8_t len = protocol_frame_length;
+	          uint8_t data[32];
+
+	          for (uint8_t i = 0; i < len; i++)
+	          {
+	              data[i] = protocol_frame_payload[i];
+	          }
+
+	          protocol_frame_ready = 0;
+
+	          // 0x21：模式切换
+	          if (type == 0x21 && len == 1)
+	          {
+	              if (data[0] <= 3)
+	              {
+	            	  if (data[0] == 3)
+	            	  {
+	            	      // MPU故障必须先完成通信恢复和重新校准
+	            		  if ((mpu_fault == 0 || mpu_communication_recovered == 1) &&
+	            		      mpu_init_ok == 1 &&
+	            		      gyro_calibration_ok == 1 &&
+	            		      mpu_data_ready == 1)
+	            	      {
+	            	          mpu_fault = 0;
+	            	          mpu_safe_state = 0;
+	            	          mpu_fault_timing = 0;
+	            	          mpu_fault_start_tick = 0;
+	            	          emergency_stop = 0;
+	            	          mpu_communication_recovered = 0;
+	            	          mpu_recovery_count = 0;
+	            	          robot_mode = 0;
+	            	      }
+	            	  }
+	                  else if (mpu_fault == 0 &&
+	                           mpu_safe_state == 0 &&
+	                           emergency_stop == 0)
+	                  {
+	                      robot_mode = data[0];
+	                  }
+	              }
+	          }
+
+	          // 0x22：急停
+	          else if (type == 0x22 && len == 1 && data[0] == 1)
+	          {
+	              emergency_stop = 1;
+
+	              mpu_motion_permit = 0;
+
+	              HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
+	              HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
+	              HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
+	              HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
+	          }
+	          // 0x23：接收上位机心跳
+	          else if (type == 0x23 && len == 1)
+	          {
+	              heartbeat_sequence = data[0];
+	              heartbeat_received = 1;
+	              last_heartbeat_tick = HAL_GetTick();
+	              command_timeout = 0;
+	              uint8_t hb_response[5] = {
+	                  0xA5,
+	                  0x23,
+	                  0x01,
+	                  heartbeat_sequence,
+	                  0x00
+	              };
+
+	              hb_response[4] = Protocol_CRC8(hb_response, 4);
+
+	              CDC_Transmit_FS(hb_response, 5);
+	          }
+	          // 0x24：固件版本查询
+	          else if (type == 0x24 && len == 2)
+	          {
+	              uint8_t tx_frame[6];
+
+	              tx_frame[0] = 0xA5;
+	              tx_frame[1] = 0x24;
+	              tx_frame[2] = 0x02;
+	              tx_frame[3] = 0x01;  // 主版本 1
+	              tx_frame[4] = 0x00;  // 次版本 0
+
+	              tx_frame[5] = Protocol_CRC8(&tx_frame[0], 5);
+
+	              CDC_Transmit_FS(tx_frame, 6);
+	          }
+	      }
+	  }
+	  if (heartbeat_received == 1 &&
+	      (HAL_GetTick() - last_heartbeat_tick) >= 3000U)
+	  {
+	      command_timeout = 1;
+	  }
+	  // MPU6050 通信恢复处理
+	  if (mpu_recovery_state == 1)
+	  {
+	      // 暂停正常数据读取
+	      mpu_data_ready = 0;
+	      gyro_calibration_ok = 0;
+	      gyro_calibration_count = 0;
+	      mpu_init_ok = 0;
+	      mpu_communication_recovered = 0;
+	      mpu_motion_permit = 0;
+	      mpu_recovery_count = 0;
+
+	      // 清空旧的零偏数据
 	      gyro_x_sum = 0;
 	      gyro_y_sum = 0;
 	      gyro_z_sum = 0;
 
-	      uint8_t calibration_failed = 0;
+	      // 进入重新初始化阶段
+	      mpu_recovery_state = 2;
+	  }
 
-	      // 连续采集200组数据
-	      for (uint16_t i = 0; i < 200; i++)
+	  if (mpu_recovery_state == 2)
+	  {
+	      // 重新初始化 MPU6050
+		  if (MPU6050_Init() == 1)
+		  {
+		      // 初始化成功，允许重新进行零偏校准
+		      gyro_calibration_ok = 0;
+		      gyro_calibration_count = 0;
+		      mpu_recovery_count = 0;
+		      mpu_recovery_state = 3;
+		  }
+	  }
+
+	  // MPU6050 陀螺仪非阻塞零偏校准
+	  if (gyro_calibration_ok == 0 && mpu_init_ok == 1)
+	  {
+	      // 第一次采样前清空累计值
+	      if (gyro_calibration_count == 0)
 	      {
-	          if (HAL_I2C_Mem_Read(&hi2c1,
-	                               mpu_found_addr << 1,
-	                               0x3B,
-	                               I2C_MEMADD_SIZE_8BIT,
-	                               (uint8_t *)mpu_raw_data,
-	                               14,
-	                               10) == HAL_OK)
-	          {
-	        	  if (mpu_fault == 0 && mpu_safe_state == 0)
-	        	  {
-	        	      // 校准阶段通信恢复，清除尚未锁存的故障计时
-	        	      mpu_fault_timing = 0;
-	        	      mpu_fault_start_tick = 0;
-	        	  }
-	              int16_t gx = (int16_t)((uint16_t)mpu_raw_data[8] << 8 |
-	                                     mpu_raw_data[9]);
-
-	              int16_t gy = (int16_t)((uint16_t)mpu_raw_data[10] << 8 |
-	                                     mpu_raw_data[11]);
-
-	              int16_t gz = (int16_t)((uint16_t)mpu_raw_data[12] << 8 |
-	                                     mpu_raw_data[13]);
-
-	              gyro_x_sum += gx;
-	              gyro_y_sum += gy;
-	              gyro_z_sum += gz;
-	          }
-	          else
-	          {
-	              calibration_failed = 1;
-	              break;
-	          }
-
-	          HAL_Delay(10);
+	          gyro_x_sum = 0;
+	          gyro_y_sum = 0;
+	          gyro_z_sum = 0;
 	      }
 
-	      if (calibration_failed == 0)
+	      // 每轮主循环只采集一组数据
+	      if (HAL_I2C_Mem_Read(&hi2c1,
+	                           mpu_found_addr << 1,
+	                           0x3B,
+	                           I2C_MEMADD_SIZE_8BIT,
+	                           (uint8_t *)mpu_raw_data,
+	                           14,
+	                           10) == HAL_OK)
+	      {if (mpu_fault == 0)
 	      {
-	          gyro_x_bias = gyro_x_sum / 200;
-	          gyro_y_bias = gyro_y_sum / 200;
-	          gyro_z_bias = gyro_z_sum / 200;
+	          mpu_fault_timing = 0;
+	          mpu_fault_start_tick = 0;
+	      }
+	          int16_t gx = (int16_t)((uint16_t)mpu_raw_data[8] << 8 |
+	                                 mpu_raw_data[9]);
 
-	          gyro_calibration_ok = 1;
+	          int16_t gy = (int16_t)((uint16_t)mpu_raw_data[10] << 8 |
+	                                 mpu_raw_data[11]);
+
+	          int16_t gz = (int16_t)((uint16_t)mpu_raw_data[12] << 8 |
+	                                 mpu_raw_data[13]);
+
+	          gyro_x_sum += gx;
+	          gyro_y_sum += gy;
+	          gyro_z_sum += gz;
+
+	          gyro_calibration_count++;
+
+	          // 累计完成200组采样
+	          if (gyro_calibration_count >= 200)
+	          {
+	              gyro_x_bias = gyro_x_sum / 200;
+	              gyro_y_bias = gyro_y_sum / 200;
+	              gyro_z_bias = gyro_z_sum / 200;
+
+	              gyro_calibration_ok = 1;
+	              gyro_calibration_count = 0;
+	          }
 	      }
 	      else
 	      {
-	    	  gyro_calibration_ok = 0;
-	    	      mpu_data_ready = 0;
+	          // 采样失败，清空本轮校准数据
+	          gyro_calibration_count = 0;
+	          gyro_x_sum = 0;
+	          gyro_y_sum = 0;
+	          gyro_z_sum = 0;
 
-	    	      // 校准阶段I2C读取失败：记录故障开始时间
-	    	      if (mpu_fault_timing == 0)
-	    	      {
-	    	          mpu_fault_start_tick = HAL_GetTick();
-	    	          mpu_fault_timing = 1;
-	    	      }
+	          mpu_data_ready = 0;
+	          mpu_recovery_count = 0;
+	          mpu_communication_recovered = 0;
+
+	          // 记录故障开始时间
+	          if (mpu_fault_timing == 0)
+	          {
+	              mpu_fault_start_tick = HAL_GetTick();
+	              mpu_fault_timing = 1;
+	          }
 	      }
 	  }
 
@@ -354,7 +634,7 @@ int main(void)
 	  {
 	      mpu_data_ready = 1;
 	      // I2C通信成功：处理故障计时与恢复计数
-	      if (mpu_fault == 0 && mpu_safe_state == 0)
+	      if (mpu_fault == 0)
 	      {
 	          // 尚未锁存故障，成功读取后清除故障计时
 	          mpu_fault_timing = 0;
@@ -365,16 +645,29 @@ int main(void)
 	      {
 	    	  // 已进入故障状态：保持禁止运动
 	    	     mpu_motion_permit = 0;
-	          // 已进入故障状态：记录连续成功次数，但不自动解除安全锁
-	          if (mpu_recovery_count < 10)
-	          {
-	              mpu_recovery_count++;
-	          }
-	          // 连续成功读取达到10次，标记通信恢复
-	          if (mpu_recovery_count >= 10)
-	          {
-	              mpu_communication_recovered = 1;
-	          }
+	    	     // 已进入故障状态：保持禁止运动
+	    	     mpu_motion_permit = 0;
+
+	    	     // 连续读取成功，达到10次后请求重新初始化
+	    	     if (mpu_recovery_count < 10)
+	    	     {
+	    	         mpu_recovery_count++;
+	    	     }
+
+	    	     if (mpu_recovery_count >= 10)
+	    	     {
+	    	         if (mpu_recovery_state == 0)
+	    	         {
+	    	             mpu_recovery_state = 1;
+	    	         }
+	    	         else if (mpu_recovery_state == 3 &&
+	    	                  gyro_calibration_ok == 1)
+	    	         {
+	    	             // 重新初始化、零偏校准及连续读取均已完成
+	    	             mpu_communication_recovered = 1;
+	    	             mpu_recovery_state = 4;
+	    	         }
+	    	     }
 	      }
 	      // 解析加速度数据
 	      accel_x = (int16_t)((uint16_t)mpu_raw_data[0] << 8 | mpu_raw_data[1]);
@@ -419,10 +712,25 @@ int main(void)
 	  else
 	  {
 		  mpu_data_ready = 0;
-		  // 读取失败：连续成功计数清零
+		  // 读取失败：清零连续成功计数
 		  mpu_recovery_count = 0;
+
+		  // 故障已锁存且连续失败达到10次，启动重新初始化
+		  if (mpu_fault == 1 &&
+		      mpu_recovery_count >= 10 &&
+		      mpu_recovery_state == 0)
+		  {
+		      mpu_recovery_state = 1;
+		  }
 		  // 通信中断，恢复标志清零
 		  mpu_communication_recovered = 0;
+		    // 恢复验证阶段再次断线：重新启动恢复流程
+		    if (gyro_calibration_ok == 1 &&
+		        (mpu_recovery_state == 3 ||
+		         mpu_recovery_state == 4))
+		    {
+		        mpu_recovery_state = 0;
+		    }
 
 		     // 只有完成陀螺仪校准后，才开始监测正常读取故障
 		     if (gyro_calibration_ok == 1)
@@ -466,6 +774,7 @@ void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
@@ -492,6 +801,12 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USB;
+  PeriphClkInit.UsbClockSelection = RCC_USBCLKSOURCE_PLL_DIV1_5;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
   }
