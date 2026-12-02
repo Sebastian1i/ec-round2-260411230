@@ -32,6 +32,8 @@ uint8_t Protocol_CRC8(uint8_t *data, uint16_t length)
 }
 
 /* USB协议逐字节解析，支持跨USB数据包 */
+
+/* USB协议逐字节解析，支持跨USB数据包 */
 void Protocol_ParseByte(uint8_t byte)
 {
     static uint8_t frame[36];
@@ -44,7 +46,19 @@ void Protocol_ParseByte(uint8_t byte)
         {
             frame[index++] = byte;
         }
+        return;
+    }
 
+    /* 防止帧缓冲区越界 */
+    if (index >= sizeof(frame))
+    {
+        index = 0;
+        expected_length = 0;
+
+        if (byte == 0xA5)
+        {
+            frame[index++] = byte;
+        }
         return;
     }
 
@@ -65,7 +79,7 @@ void Protocol_ParseByte(uint8_t byte)
     if (expected_length > 0 && index >= expected_length)
     {
         uint8_t crc = Protocol_CRC8(
-            &frame[0],
+            frame,
             expected_length - 1
         );
 
@@ -87,3 +101,4 @@ void Protocol_ParseByte(uint8_t byte)
         expected_length = 0;
     }
 }
+

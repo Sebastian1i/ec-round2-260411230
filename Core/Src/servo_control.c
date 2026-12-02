@@ -1,103 +1,171 @@
 
 #include "servo_control.h"
+#include <string.h>
 
-/* TIM2 由 main.c 中的 CubeMX 初始化 */
 extern TIM_HandleTypeDef htim2;
 
-/* 四路舵机对应的定时器通道 */
 static const uint32_t servo_channels[SERVO_COUNT] =
 {
-    TIM_CHANNEL_1,  /* A1 - PA0 */
-    TIM_CHANNEL_2,  /* A2 - PA1 */
-    TIM_CHANNEL_3,  /* A3 - PA2 */
-    TIM_CHANNEL_4   /* A4 - PA3 */
+    TIM_CHANNEL_1,
+    TIM_CHANNEL_2,
+    TIM_CHANNEL_3,
+    TIM_CHANNEL_4
 };
 
-/*
- * 校准参数暂不设置默认值。
- * 必须完成安全行程校准后，才能配置各舵机范围。
- */
 static Servo_Config_t servo_configs[SERVO_COUNT] = {0};
+static Servo_Angle_Config_t angle_configs[SERVO_COUNT] = {0};
+static uint8_t angle_config_valid[SERVO_COUNT] = {0};
 
-/* 初始化舵机控制模块 */
+/* 软件限位记录：bit0～bit3 对应 A1～A4 */
+static uint8_t servo_limit_flags = 0;
+
 void Servo_Control_Init(void)
 {
-    for (uint8_t i = 0; i < SERVO_COUNT; i++)
-    {
-        servo_configs[i].min_pulse = 0;
-        servo_configs[i].max_pulse = 0;
-        servo_configs[i].center_pulse = 0;
-    }
+    memset(servo_configs, 0, sizeof(servo_configs));
+    memset(angle_configs, 0, sizeof(angle_configs));
+    memset(angle_config_valid, 0, sizeof(angle_config_valid));
+
+    servo_limit_flags = 0;
 }
 
-/* 设置舵机校准参数 */
-HAL_StatusTypeDef Servo_Set_Config(
-    Servo_ID_t id,
-    Servo_Config_t config)
+HAL_StatusTypeDef Servo_Set_Config(Servo_ID_t id, Servo_Config_t config)
 {
     if (id >= SERVO_COUNT)
-    {
         return HAL_ERROR;
-    }
 
     if (config.min_pulse >= config.max_pulse)
-    {
         return HAL_ERROR;
-    }
 
     if (config.center_pulse < config.min_pulse ||
         config.center_pulse > config.max_pulse)
-    {
         return HAL_ERROR;
-    }
 
     servo_configs[id] = config;
 
     return HAL_OK;
 }
 
-/* 设置单个舵机脉冲宽度 */
-HAL_StatusTypeDef Servo_Set_Pulse(
-    Servo_ID_t id,
-    uint16_t pulse)
+HAL_StatusTypeDef Servo_Set_Pulse(Servo_ID_t id, uint16_t pulse)
 {
     if (id >= SERVO_COUNT)
-    {
         return HAL_ERROR;
-    }
 
-    /* 未完成校准时禁止写入 */
     if (servo_configs[id].max_pulse == 0)
-    {
         return HAL_ERROR;
-    }
 
-    /* 禁止超出已配置的安全范围 */
     if (pulse < servo_configs[id].min_pulse ||
         pulse > servo_configs[id].max_pulse)
-    {
         return HAL_ERROR;
-    }
 
-    /* 仅更新比较寄存器，不启动 PWM */
-    __HAL_TIM_SET_COMPARE(
-        &htim2,
-        servo_channels[id],
-        pulse
-    );
+    __HAL_TIM_SET_COMPARE(&htim2, servo_channels[id], pulse);
 
     return HAL_OK;
 }
 
-/* 获取舵机校准参数 */
 Servo_Config_t Servo_Get_Config(Servo_ID_t id)
 {
     Servo_Config_t empty_config = {0};
 
     if (id >= SERVO_COUNT)
-    {
         return empty_config;
-    }
 
     return servo_configs[id];
+}
+
+uint8_t Servo_Set_Angle_Config(
+    Servo_ID_t id,
+    Servo_Angle_Config_t config)
+{
+    if (id >= SERVO_COUNT)
+        return 0;
+
+    if (config.min_angle >= config.max_angle)
+        return 0;
+
+    if (config.min_pulse >= config.max_pulse)
+        return 0;
+
+    if (config.min_pulse < 500 || config.max_pulse > 2500)
+        return 0;
+
+    angle_configs[id] = config;
+    angle_config_valid[id] = 1;
+
+    servo_configs[id].min_pulse = config.min_pulse;
+    servo_configs[id].max_pulse = config.max_pulse;
+    servo_configs[id].center_pulse =
+        (uint16_t)((config.min_pulse + config.max_pulse) / 2);
+
+    return 1;
+}
+
+
+/* 按配置限制目标角度，并记录越界关节 */
+int16_t Servo_Clamp_Angle(Servo_ID_t id, int16_t angle)
+{
+    Servo_Angle_Config_t *config;
+
+    if (id >= SERVO_COUNT || !angle_config_valid[id])
+        return angle;
+
+    config = &angle_configs[id];
+
+    if (angle < config->min_angle)
+    {
+        angle = config->min_angle;
+        servo_limit_flags |= (uint8_t)(1U << id);
+    }
+
+    if (angle > config->max_angle)
+    {
+        angle = config->max_angle;
+        servo_limit_flags |= (uint8_t)(1U << id);
+    }
+
+    return angle;
+}
+
+uint8_t Servo_Set_Angle(Servo_ID_t id, int16_t angle)
+{
+    Servo_Angle_Config_t *config;
+    int32_t pulse;
+    int32_t angle_range;
+    int32_t pulse_range;
+
+    if (id >= SERVO_COUNT || !angle_config_valid[id])
+        return 0;
+
+    config = &angle_configs[id];
+
+    angle = Servo_Clamp_Angle(id, angle);
+
+    angle_range = config->max_angle - config->min_angle;
+    pulse_range = config->max_pulse - config->min_pulse;
+
+    if (config->reverse)
+    {
+        pulse = config->max_pulse -
+                (int32_t)(angle - config->min_angle) *
+                pulse_range / angle_range;
+    }
+    else
+    {
+        pulse = config->min_pulse +
+                (int32_t)(angle - config->min_angle) *
+                pulse_range / angle_range;
+    }
+
+    return Servo_Set_Pulse(id, (uint16_t)pulse) == HAL_OK;
+}
+
+/* 获取限位记录 */
+uint8_t Servo_Get_Limit_Flags(void)
+{
+    return servo_limit_flags;
+}
+
+/* 清除全部限位记录 */
+void Servo_Clear_Limit_Flags(void)
+{
+    servo_limit_flags = 0;
 }

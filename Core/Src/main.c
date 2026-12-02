@@ -25,6 +25,7 @@
 #include "usbd_cdc_if.h"
 #include "robot_protocol.h"
 #include "robot_control.h"
+#include "servo_control.h"
 #include <math.h>
 /* USER CODE END Includes */
 
@@ -47,11 +48,10 @@
 I2C_HandleTypeDef hi2c1;
 
 TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
-extern volatile uint8_t usb_rx_data[64];
-extern volatile uint16_t usb_rx_length;
-extern volatile uint8_t usb_rx_ready;
+
 // 上位机协议控制状态
 volatile uint8_t robot_mode = 0;
 volatile uint8_t emergency_stop = 0;
@@ -60,6 +60,7 @@ volatile uint8_t protocol_error = 0;
 volatile uint32_t last_heartbeat_tick = 0;
 volatile uint8_t heartbeat_received = 0;
 volatile uint8_t heartbeat_sequence = 0;
+volatile uint32_t last_communication_tick = 0;
 // 0x20：四关节目标角度缓存，单位0.1°
 volatile int16_t joint_target[4] = {0};
 
@@ -72,6 +73,8 @@ volatile int16_t joint_current_est[4] = {0};
 
 // 状态上报周期控制
 uint32_t last_status_report_tick = 0;
+// 运动插补更新节拍
+volatile uint8_t motion_update_flag = 0;
 // 运动执行状态（当前为软件模拟，不输出PWM）
 volatile uint8_t motion_active = 0;
 
@@ -127,8 +130,9 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
-
+uint8_t CDC_ReadByte(uint8_t *data);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -240,20 +244,22 @@ uint8_t MPU6050_Init(void)
 // USB协议逐字节解析，支持跨USB数据包
 // 发送0x10机械臂状态报告
 // 软件运动执行：按指定时间插值更新四个关节的角度估算值
+
 void Robot_Update_Motion(void)
 {
-    // 安全保护：出现异常时立即取消软件运动任务
+    // 安全保护
     if (emergency_stop ||
         command_timeout ||
         mpu_fault ||
         mpu_safe_state ||
         protocol_error ||
-        robot_mode > 1)
+		robot_mode > 1)
     {
         motion_active = 0;
         target_command_ready = 0;
         return;
     }
+
     // 收到新的目标指令
     if (target_command_ready)
     {
@@ -267,7 +273,6 @@ void Robot_Update_Motion(void)
 
         motion_duration_ms = target_duration;
 
-        // duration=0 表示最快速度，这里先按立即完成处理
         if (motion_duration_ms == 0)
         {
             motion_duration_ms = 1;
@@ -282,31 +287,117 @@ void Robot_Update_Motion(void)
 
     uint32_t elapsed = HAL_GetTick() - motion_start_tick;
 
-    // 运动时间到达，直接写入最终目标
+    // 运动完成
     if (elapsed >= motion_duration_ms)
     {
         for (uint8_t i = 0; i < 4; i++)
         {
             joint_current_est[i] = motion_goal_angle[i];
+
+            if (!Robot_Set_Joint_Angle((Servo_ID_t)i,
+                                       joint_current_est[i]))
+            {
+            	motion_active = 0;
+            	target_command_ready = 0;
+            	emergency_stop = 1;
+
+            	Robot_Report_Fault();
+            	Robot_Emergency_Stop();
+
+            	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
+            	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
+            	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
+            	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
+
+            	return;
+            }
         }
 
         motion_active = 0;
         return;
     }
 
-    // 按时间比例进行线性插值
+    // 计算运动进度
+    // 计算运动进度
+    float progress = (float)elapsed / motion_duration_ms;
+    float ratio = progress;
+
+    // 根据协议选择运动曲线
+    if (target_profile == 0)
+    {
+        // 阶跃：直接到达目标位置
+        ratio = 1.0f;
+    }
+    else if (target_profile == 1)
+    {
+        // 梯形速度曲线：20%加速、60%匀速、20%减速
+        const float accel_time = 0.2f;
+        const float peak_velocity = 1.0f / (1.0f - accel_time);
+
+        if (progress < accel_time)
+        {
+            ratio = 0.5f * peak_velocity *
+                    progress * progress / accel_time;
+        }
+        else if (progress < (1.0f - accel_time))
+        {
+            ratio = 0.5f * peak_velocity * accel_time +
+                    peak_velocity * (progress - accel_time);
+        }
+        else
+        {
+            float remaining = 1.0f - progress;
+
+            ratio = 1.0f -
+                    0.5f * peak_velocity *
+                    remaining * remaining / accel_time;
+        }
+    }
+    else if (target_profile == 2)
+    {
+        // 五次 S 曲线：平滑加速和减速
+        float t2 = progress * progress;
+        float t3 = t2 * progress;
+        float t4 = t3 * progress;
+        float t5 = t4 * progress;
+
+        ratio = 10.0f * t3 - 15.0f * t4 + 6.0f * t5;
+    }
+
+    // 更新四路关节角度
     for (uint8_t i = 0; i < 4; i++)
     {
         int32_t start = motion_start_angle[i];
         int32_t diff = (int32_t)motion_goal_angle[i] - start;
 
-        int64_t current =
-            (int64_t)start +
-            (int64_t)diff * (int64_t)elapsed / motion_duration_ms;
+        joint_current_est[i] =
+            (int16_t)(start + (int32_t)(diff * ratio));
 
-        joint_current_est[i] = (int16_t)current;
+        if (!Robot_Set_Joint_Angle((Servo_ID_t)i,
+                                   joint_current_est[i]))
+        {
+        	motion_active = 0;
+        	target_command_ready = 0;
+        	emergency_stop = 1;
+
+        	Robot_Report_Fault();
+        	Robot_Emergency_Stop();
+
+        	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
+        	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
+        	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
+        	HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
+
+        	return;
+        }
+    }
+    // 阶跃模式已经直接到达目标，立即结束运动
+    if (target_profile == 0)
+    {
+        motion_active = 0;
     }
 }
+
 void Robot_Send_Status_Report(void)
 {
     uint32_t now = HAL_GetTick();
@@ -356,10 +447,7 @@ void Robot_Send_Status_Report(void)
     // bit0：自动模式
     if (robot_mode == 1)
         status |= (1U << 0);
-
-    // bit1：回零模式
-    if (robot_mode == 2)
-        status |= (1U << 1);
+    // bit1：回零模式，当前版本暂未实现
 
     // bit2：故障
     if (mpu_fault || mpu_safe_state || emergency_stop || protocol_error)
@@ -382,7 +470,7 @@ void Robot_Send_Status_Report(void)
     tx_frame[22] = Protocol_CRC8(tx_frame, 22);
 
     // USB发送成功后更新发送时间
-    if (CDC_Transmit_FS(tx_frame, sizeof(tx_frame)) == USBD_OK)
+    if (CDC_QueueStatus_FS(tx_frame, sizeof(tx_frame)) == USBD_OK)
     {
         last_status_report_tick = now;
     }
@@ -405,7 +493,7 @@ int main(void)
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
-
+  last_communication_tick = HAL_GetTick();
   /* USER CODE BEGIN Init */
 
   /* USER CODE END Init */
@@ -422,15 +510,17 @@ int main(void)
   MX_TIM2_Init();
   MX_I2C1_Init();
   MX_USB_DEVICE_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   Robot_Control_Init();
 
-  /*HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);*/
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
   // MPU6050 上电初始化与自检
   MPU6050_Init();
+  // A4 暂不启动，等待夹爪行程标定完成
   if (mpu_init_ok == 0)
   {
       mpu_fault = 1;
@@ -448,6 +538,7 @@ int main(void)
       HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
   }
   /* USER CODE END 2 */
+  HAL_TIM_Base_Start_IT(&htim3);
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -457,171 +548,227 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 	  // USB CDC接收数据，逐字节送入协议解析器
-	  if (usb_rx_ready == 1)
-	  {
-	      uint8_t rx_temp[64];
-	      uint16_t rx_len = usb_rx_length;
 
-	      if (rx_len > 64)
-	          rx_len = 64;
+	    // USB CDC接收数据，逐字节送入协议解析器
+	    uint8_t rx_byte;
 
-	      // 先复制接收缓存
-	      for (uint16_t i = 0; i < rx_len; i++)
-	      {
-	          rx_temp[i] = usb_rx_data[i];
-	      }
+	    while (CDC_ReadByte(&rx_byte))
+	    {
+	        Protocol_ParseByte(rx_byte);
 
-	      // 释放接收缓存
-	      usb_rx_ready = 0;
+	        // 处理已经通过CRC校验的完整协议帧
+	        if (protocol_frame_ready == 1)
+	        {
+	            uint8_t type = protocol_frame_type;
+	            uint8_t len = protocol_frame_length;
+	            uint8_t data[32];
 
-	      // 逐字节解析，支持跨USB包的帧
-	      for (uint16_t i = 0; i < rx_len; i++)
-	      {
-	          Protocol_ParseByte(rx_temp[i]);
+	            for (uint8_t j = 0; j < len; j++)
+	            {
+	                data[j] = protocol_frame_payload[j];
+	            }
 
-	          // 处理已经通过CRC校验的完整协议帧
-	          if (protocol_frame_ready == 1)
-	          {
-	              uint8_t type = protocol_frame_type;
-	              uint8_t len = protocol_frame_length;
-	              uint8_t data[32];
+	            protocol_frame_ready = 0;
 
-	              for (uint8_t j = 0; j < len; j++)
-	              {
-	                  data[j] = protocol_frame_payload[j];
-	              }
 
-	              protocol_frame_ready = 0;
 
-	              // 0x20：四关节目标角度
-	              if (type == 0x20 && len == 11)
-	              {
-	                  uint8_t profile = data[10];
+	            // 0x20：四关节目标角度
+	            if (type == 0x20 && len == 11)
+	            {
+	                uint8_t profile = data[10];
 
-	                  if (profile <= 2 &&
-	                      emergency_stop == 0 &&
-	                      command_timeout == 0 &&
-	                      mpu_fault == 0 &&
-	                      mpu_safe_state == 0 &&
-	                      protocol_error == 0 &&
-	                      robot_mode <= 1)
-	                  {
-	                      for (uint8_t j = 0; j < 4; j++)
-	                      {
-	                          joint_target[j] =
-	                              (int16_t)((uint16_t)data[j * 2] |
-	                              ((uint16_t)data[j * 2 + 1] << 8));
-	                      }
+	                uint16_t received_duration =
+	                    (uint16_t)((uint16_t)data[8] |
+	                    ((uint16_t)data[9] << 8));
 
-	                      target_duration =
-	                          (uint16_t)((uint16_t)data[8] |
-	                          ((uint16_t)data[9] << 8));
+	                int16_t raw_angles[4];
 
-	                      target_profile = profile;
-	                      target_command_ready = 1;
-	                  }
-	              }
+	                // 先解析原始角度，不修改限位标志
+	                for (uint8_t j = 0; j < 4; j++)
+	                {
+	                    raw_angles[j] =
+	                        (int16_t)((uint16_t)data[j * 2] |
+	                        ((uint16_t)data[j * 2 + 1] << 8));
+	                }
 
-	              // 0x21：模式切换
-	              if (type == 0x21 && len == 1)
-	              {
-	                  if (data[0] <= 3)
-	                  {
-	                      if (data[0] == 3)
-	                      {
-	                          // 故障恢复条件检查
-	                          if ((mpu_fault == 0 || mpu_communication_recovered == 1) &&
-	                              mpu_init_ok == 1 &&
-	                              gyro_calibration_ok == 1 &&
-	                              mpu_data_ready == 1 &&
-	                              Robot_Clear_Fault() == HAL_OK)
-	                          {
-	                              mpu_fault = 0;
-	                              mpu_safe_state = 0;
-	                              mpu_fault_timing = 0;
-	                              mpu_fault_start_tick = 0;
-	                              mpu_communication_recovered = 0;
-	                              mpu_recovery_count = 0;
-	                              robot_mode = 0;
-	                              emergency_stop = 0;
-	                              motion_active = 0;
-	                              target_command_ready = 0;
-	                          }
-	                      }
-	                      else if (mpu_fault == 0 &&
-	                               mpu_safe_state == 0 &&
-	                               emergency_stop == 0)
-	                      {
-	                          robot_mode = data[0];
-	                          motion_active = 0;
-	                          target_command_ready = 0;
-	                      }
-	                  }
-	              }
+	                // 检查指令参数和当前运行状态
+	                if (received_duration >= 100 &&
+	                    received_duration <= 10000 &&
+	                    profile <= 2 &&
+	                    emergency_stop == 0 &&
+	                    mpu_fault == 0 &&
+	                    mpu_safe_state == 0 &&
+	                    protocol_error == 0 &&
+	                    motion_active == 0 &&
+	                    target_command_ready == 0 &&
+	                    (robot_mode == 0 || robot_mode == 1))
+	                {
+	                    // 新的有效目标指令开始，清除上一次限位记录
+	                    Robot_Clear_Limit_Flags();
 
-	              // 0x22：急停
-	              else if (type == 0x22 && len == 1 && data[0] == 1)
-	              {
-	                  emergency_stop = 1;
-	                  Robot_Emergency_Stop();
+	                    // 对四路目标角度执行软件限位
+	                    for (uint8_t j = 0; j < 4; j++)
+	                    {
+	                        joint_target[j] =
+	                            Servo_Clamp_Angle((Servo_ID_t)j, raw_angles[j]);
+	                    }
 
-	                  mpu_motion_permit = 0;
-	                  motion_active = 0;
-	                  target_command_ready = 0;
+	                    target_duration = received_duration;
+	                    target_profile = profile;
 
-	                  HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
-	                  HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
-	                  HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
-	                  HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
-	              }
+	                    last_communication_tick = HAL_GetTick();
+	                    command_timeout = 0;
+	                    target_command_ready = 1;
+	                }
+	            }
 
-	              // 0x23：接收上位机心跳
-	              else if (type == 0x23 && len == 1)
-	              {
-	                  heartbeat_sequence = data[0];
-	                  heartbeat_received = 1;
-	                  last_heartbeat_tick = HAL_GetTick();
-	                  command_timeout = 0;
 
-	                  uint8_t hb_response[5] = {
-	                      0xA5,
-	                      0x23,
-	                      0x01,
-	                      heartbeat_sequence,
-	                      0x00
-	                  };
+	            // 0x21：模式切换
+	            if (type == 0x21 && len == 1)
+	            {
+	                if (data[0] <= 3)
+	                {
+	                    if (data[0] == 3)
+	                    {
+	                        // 故障恢复条件检查
+	                        if ((mpu_fault == 0 || mpu_communication_recovered == 1) &&
+	                            mpu_init_ok == 1 &&
+	                            gyro_calibration_ok == 1 &&
+	                            mpu_data_ready == 1 &&
+	                            Robot_Clear_Fault() == HAL_OK)
+	                        {
+	                        	{
+	                        	    HAL_StatusTypeDef pwm_status = HAL_OK;
 
-	                  hb_response[4] = Protocol_CRC8(hb_response, 4);
+	                        	    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)
+	                        	        pwm_status = HAL_ERROR;
 
-	                  CDC_Transmit_FS(hb_response, 5);
-	              }
+	                        	    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2) != HAL_OK)
+	                        	        pwm_status = HAL_ERROR;
 
-	              // 0x24：固件版本查询
-	              else if (type == 0x24 && len == 2)
-	              {
-	                  uint8_t tx_frame[6];
+	                        	    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3) != HAL_OK)
+	                        	        pwm_status = HAL_ERROR;
 
-	                  tx_frame[0] = 0xA5;
-	                  tx_frame[1] = 0x24;
-	                  tx_frame[2] = 0x02;
-	                  tx_frame[3] = 0x01;
-	                  tx_frame[4] = 0x00;
-	                  tx_frame[5] = Protocol_CRC8(tx_frame, 5);
+	                        	    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4) != HAL_OK)
+	                        	        pwm_status = HAL_ERROR;
 
-	                  CDC_Transmit_FS(tx_frame, 6);
-	              }
-	          }
-	      }
-	  }
-	  if (heartbeat_received == 1 &&
-	      (HAL_GetTick() - last_heartbeat_tick) >= 3000U)
-	  {
-	      command_timeout = 1;
-	  }
-	  // 更新四关节运动进度
-	  Robot_Update_Motion();
+	                        	    if (pwm_status == HAL_OK)
+	                        	    {
+	                        	        mpu_fault = 0;
+	                        	        mpu_safe_state = 0;
+	                        	        mpu_fault_timing = 0;
+	                        	        mpu_fault_start_tick = 0;
+	                        	        mpu_communication_recovered = 0;
+	                        	        mpu_recovery_count = 0;
+	                        	        command_timeout = 0;
+	                        	        heartbeat_received = 0;
+	                        	        last_heartbeat_tick = HAL_GetTick();
+
+	                        	        robot_mode = 0;
+	                        	        emergency_stop = 0;
+	                        	        motion_active = 0;
+	                        	        target_command_ready = 0;
+	                        	    }
+	                        	    else
+	                        	    {
+	                        	        HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
+	                        	        HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
+	                        	        HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
+	                        	        HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
+
+	                        	        emergency_stop = 1;
+	                        	        robot_mode = 0;
+	                        	        motion_active = 0;
+	                        	        target_command_ready = 0;
+
+	                        	        Robot_Report_Fault();
+	                        	        Robot_Emergency_Stop();
+	                        	    }
+	                        	}
+	                        }
+	                    }
+	                    else if (mpu_fault == 0 &&
+	                             mpu_safe_state == 0 &&
+	                             emergency_stop == 0)
+	                    {
+	                        robot_mode = data[0];
+	                        motion_active = 0;
+	                        target_command_ready = 0;
+	                    }
+	                }
+	            }
+
+	            // 0x22：急停
+	            else if (type == 0x22 && len == 1 && data[0] == 1)
+	            {
+	                emergency_stop = 1;
+	                Robot_Emergency_Stop();
+	                mpu_motion_permit = 0;
+	                motion_active = 0;
+	                target_command_ready = 0;
+
+	                HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_1);
+	                HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_2);
+	                HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
+	                HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
+	            }
+
+	            // 0x23：接收上位机心跳
+	            else if (type == 0x23 && len == 1)
+	            {
+	            	heartbeat_sequence = data[0];
+	            	heartbeat_received = 1;
+	            	last_heartbeat_tick = HAL_GetTick();
+	            	last_communication_tick = HAL_GetTick();
+	            	command_timeout = 0;
+
+	                uint8_t hb_response[5] = {
+	                    0xA5,
+	                    0x23,
+	                    0x01,
+	                    heartbeat_sequence,
+	                    0x00
+	                };
+
+	                hb_response[4] = Protocol_CRC8(hb_response, 4);
+	                CDC_Transmit_FS(hb_response, 5);
+	            }
+
+	            // 0x24：固件版本查询
+	            else if (type == 0x24 && len == 2)
+	            {
+	                uint8_t tx_frame[6];
+
+	                tx_frame[0] = 0xA5;
+	                tx_frame[1] = 0x24;
+	                tx_frame[2] = 0x02;
+	                tx_frame[3] = 0x01;
+	                tx_frame[4] = 0x00;
+	                tx_frame[5] = Protocol_CRC8(tx_frame, 5);
+
+	                CDC_Transmit_FS(tx_frame, 6);
+	            }
+	        }
+	    }
+
+	    // 通信超时检测：3秒内没有收到有效目标指令或心跳
+	    if ((HAL_GetTick() - last_communication_tick) >= 3000U &&
+	        command_timeout == 0)
+	    {
+	        command_timeout = 1;
+	        motion_active = 0;
+	        target_command_ready = 0;
+	    }
+
+	    // 每5ms更新一次运动插补，目标频率200Hz
+	    if (motion_update_flag)
+	    {
+	        motion_update_flag = 0;
+	        Robot_Update_Motion();
+	    }
 	  // 周期性向上位机发送机械臂状态
 	  Robot_Send_Status_Report();
+	  CDC_Tx_Service_FS();
 	  // MPU6050 通信恢复处理
 	  if (mpu_recovery_state == 1)
 	  {
@@ -727,47 +874,8 @@ int main(void)
 	      }
 	  }
 
-	  // 三只舵机先回到中位
-	  /*__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1500);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 1500);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 1500);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 750);
-	  HAL_Delay(2000);
+	  // 舵机临时测试代码已移除，等待统一运动控制模块驱动
 
-	  // 测试 A1：PA0 / TIM2_CH1
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1400);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1600);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1500);
-	  HAL_Delay(1500);
-
-	  // 测试 A2：PA1 / TIM2_CH2
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 1400);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 1600);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 1500);
-	  HAL_Delay(1500);
-
-	  // 测试 A3：PA2 / TIM2_CH3
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 1400);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 1600);
-	  HAL_Delay(1000);
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 1500);
-	  HAL_Delay(2000);
-
-
-	  //夹爪，pa3，ch4
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 750);
-	  HAL_Delay(2000);
-
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 700);
-	  HAL_Delay(2000);
-
-	  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 710);
-	  HAL_Delay(2000);*/
 	  if (gyro_calibration_ok == 1 &&
 	      HAL_I2C_Mem_Read(&hi2c1,
 	                       mpu_found_addr << 1,
@@ -901,7 +1009,6 @@ int main(void)
 	      HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
 	      HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_4);
 	  }
-	  HAL_Delay(10);
 
   }
   /* USER CODE END 3 */
@@ -969,7 +1076,7 @@ static void MX_I2C1_Init(void)
 
   /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.ClockSpeed = 400000;
   hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
   hi2c1.Init.OwnAddress1 = 0;
   hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
@@ -1059,6 +1166,51 @@ static void MX_TIM2_Init(void)
 }
 
 /**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 7199;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 49;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -1092,6 +1244,14 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM3)
+    {
+        motion_update_flag = 1;
+    }
+}
 
 /* USER CODE END 4 */
 
