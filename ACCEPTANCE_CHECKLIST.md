@@ -76,9 +76,10 @@
 - [ ] Release 预设干净目录构建成功
 - [x] CMakeLists.txt 已启用 -Wall 与 -Wextra
 - [x] Release 固件已下载并通过 ST-Link 下载后校验
-- [ ] 仓库名改为考核方要求的 ec-round2-<学号>，并更新本地 origin（当前仓库名仍为 stm32-4dof-robot-arm；需有准确学号及确认后再改）
-- [ ] README 接线、版本、协议及 AI.MD 链接保持完整
-- [ ] 清理/确认仓库无 build 目录、临时产物和禁止项文件
+- [x] GitHub 仓库名已改为考核方要求的 `ec-round2-260411230`，仓库为 Public；改名后 `main` 与 `v2.0.0` 历史引用保持不变
+- [ ] 本地 Git `origin` 已更新为 `https://github.com/Sebastian1i/ec-round2-260411230.git`（需在项目电脑执行并核验）
+- [x] README 接线、工具链版本、协议说明及根目录 `AI.MD` 链接已核对存在
+- [x] GitHub `main` 分支递归文件树未发现 `build/`、`Debug/`、`Release/` 或 ELF/HEX/BIN/MAP/O/A 编译产物；`.gitignore` 已包含相应忽略规则
 - [ ] 答辩随机抽查 3 处代码及硬件时序说明
 
 ## D：设计说明、采购与 AI 记录
