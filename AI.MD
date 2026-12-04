@@ -156,10 +156,10 @@ Commit Hash 在提交完成后回填，并与 Git 历史记录对应。
 ### 记录 010：上位机连续目标命令兼容
 
 - 日期：2026-12-05
-- 涉及文件或模块：`Core/Src/main.c`、README.md、DESIGN_DESCRIPTION.md、ACCEPTANCE_CHECKLIST.md、PROJECT_STATUS.md、RELEASE_NOTES_V2.0_FINAL.md。
+- 涉及文件或模块：`Core/Src/main.c`、README.md、DESIGN_DESCRIPTION.md、ACCEPTANCE_CHECKLIST.md、PROJECT_STATUS.md、RELEASE_NOTES_V2.0_FINAL.md、PROTOCOL_COMPATIBILITY.md。
 - 用途：修正固件在运动中拒绝后续 0x20 目标帧的问题，以兼容上位机建议的连续下发方式。
 - 是否采用：已写入主分支。运动过程中允许接收新目标，单槽仅保留最新待执行目标；当前轨迹不被打断，完成后执行最新目标。
 - 验证方式：静态检查确认协议接收端不再因 motion_active/target_command_ready 拒绝目标，运动更新端只在当前轨迹结束后消费待执行目标。仍需 ARM GCC 构建和上位机 20 Hz 连续下发测试。
 - 对应 Commit 短哈希：`abbe6ec`
-- 文档对应提交：README `d3087ca`；设计说明 `ee6a736`；验收清单 `07053e4`；项目状态 `92b9632`；发布记录 `2108cb1`。
+- 文档对应提交：README `d3087ca`；设计说明 `ee6a736`；验收清单 `07053e4`；项目状态 `92b9632`；发布记录 `2108cb1`；协议兼容说明 `f25225b`；README 协议说明链接 `9871841`。
 - 人工工作：项目负责人负责在实验室上位机下验证命令节奏、滞后和运动连续性。
