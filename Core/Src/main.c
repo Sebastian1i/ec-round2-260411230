@@ -771,8 +771,19 @@ static void Robot_Process_Protocol(void)
                 (uint16_t)data[8] |
                 ((uint16_t)data[9] << 8);
 
-            uint8_t profile = data[10];
+            uint8_t requested_profile = data[10];
+            uint8_t profile = requested_profile;
             int16_t raw_angles[4];
+
+            /*
+             * 协议 V1.0 的 profile=0 表示阶跃，但任务书 T2 禁止
+             * 关节角度阶跃。为兼容上位机枚举，0 映射为梯形规划，
+             * 保留平滑运动约束；1=梯形、2=S 曲线。
+             */
+            if (profile == 0U)
+            {
+                profile = 1U;
+            }
 
             for (uint8_t i = 0; i < 4; i++)
             {
