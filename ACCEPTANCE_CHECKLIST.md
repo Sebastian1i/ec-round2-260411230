@@ -9,7 +9,9 @@
 - [x] USART1 PA9/PA10，115200 8N1；启动行包含工程名、SYSCLK、复位原因和 CSR
 - [x] PB12 外接常开按键，内部上拉、按下接 GND、30 ms 消抖，按下翻转 PC13
 - [ ] 当前实物接线下串口输出与按键功能复测
-- [ ] 干净环境构建、烧录及启动自检
+- [x] STM32CubeIDE Debug Clean Build：0 errors、0 warnings
+- [x] Release 配置构建：增量构建日志 0 errors、0 warnings（Release Clean 后自动构建曾执行，但未单独留存其完整日志）
+- [x] Release 固件经 ST-Link 下载至 0x08000000，下载后校验成功；程序恢复运行后未观察到明显异常
 - [ ] 供电拓扑、IO 电平和保护措施实物核对；完成原理图标注
 
 ## T1：单轴 PWM 驱动
@@ -62,7 +64,7 @@
 - [ ] 连续 10 分钟无丢帧、乱码、断开
 - [ ] USB 拔插后 1 秒内恢复
 
-**协议兼容说明：** profile=0 在协议中定义为阶跃，但任务书 T2 禁止阶跃；当前固件只接受 profile=1/2，收到 profile=0 不启动运动。限位状态位与协议保留位冲突，未擅自占用 bit6/bit7。
+**协议兼容说明：** profile=0 在协议中定义为阶跃，但任务书 T2 禁止阶跃；当前固件将 profile=0 转换为 profile=1（梯形规划），不执行阶跃。profile=1/2 分别为梯形/S 曲线。限位状态位与协议保留位冲突，未擅自占用 bit6/bit7。
 
 ## G1～G5：工程与代码
 
@@ -72,9 +74,9 @@
 - [x] GCC 14.3.1、CMake 4.4.3、Ninja 1.13.2 本机版本已确认
 - [x] 独立目录 Debug 配置、编译和链接成功；生成 ELF/HEX/BIN/MAP
 - [ ] Release 预设干净目录构建成功
-- [ ] 补齐任务书要求的 -Wall（当前 CMakeLists 已有 -Wextra）
-- [ ] 最终 Release 镜像下载及烧录验证
-- [ ] 仓库名改为 ec-round2-<学号>，并更新本地 origin
+- [x] CMakeLists.txt 已启用 -Wall 与 -Wextra
+- [x] Release 固件已下载并通过 ST-Link 下载后校验
+- [ ] 仓库名改为考核方要求的 ec-round2-<学号>，并更新本地 origin（当前仓库名仍为 stm32-4dof-robot-arm；需有准确学号及确认后再改）
 - [ ] README 接线、版本、协议及 AI.MD 链接保持完整
 - [ ] 清理/确认仓库无 build 目录、临时产物和禁止项文件
 - [ ] 答辩随机抽查 3 处代码及硬件时序说明
@@ -86,7 +88,7 @@
 - [ ] 核实是否还有未记入的试错/返工/运费支出
 - [ ] 附与实物板一致的原理图标注截图
 - [ ] 供电与接口安全检查表完成实物测量
-- [ ] AI.MD 与相关 AI commit 的 AI:/Verified: 标记逐条对应
+- [ ] AI.MD 历史记录与相关 AI commit 的 AI:/Verified: 标记逐条对应；历史提交未统一带标记，已在 AI.MD 说明，不改写历史
 - [ ] 按通知准备现场演示或 5 分钟以内演示视频
 
 ## 选做项
@@ -99,3 +101,12 @@
 ## 当前发布门槛
 
 Debug CMake 构建已通过；Release 构建、上位机联调及多项量化实机指标尚未完成。本清单不代表全部验收通过。
+
+
+## 2026-12-05 最终构建与下载记录
+
+- Debug Clean Build：通过，0 errors、0 warnings。
+- Release：已执行 Clean 操作，IDE 随后自动触发构建；可留存的 Release 构建日志为增量构建，0 errors、0 warnings。不得将增量日志单独描述为完整 Clean Build 证据。
+- Release 镜像：ST-Link 写入 56,332 B，地址 0x08000000；Download verified successfully。
+- 启动观察：项目负责人反馈程序恢复运行后未观察到明显异常。
+- 以上不替代 T1～T5a 的量化实机验收和上位机联调。
