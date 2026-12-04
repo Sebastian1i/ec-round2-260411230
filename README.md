@@ -100,6 +100,7 @@ cmake --build --preset Debug
 - [采购明细](PURCHASE_AND_COSTS.md)
 - [最终 PWM 标定](FINAL_PWM_CALIBRATION.md)
 - [AI 使用记录](AI.MD)
+- [上下位机协议兼容说明](PROTOCOL_COMPATIBILITY.md)
 - [演示与验收记录](DEMO_AND_ACCEPTANCE_RECORD.md)
 
 演示视频链接：尚未提交；按考核方最终通知决定现场演示或视频提交。
