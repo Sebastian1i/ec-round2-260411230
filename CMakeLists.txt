@@ -27,6 +27,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 # Core project settings
 project(${CMAKE_PROJECT_NAME})
 add_compile_options(
+    -Wall
     -Wextra
     $<$<CONFIG:Debug>:-Og>
     $<$<CONFIG:Release>:-O2>
