@@ -59,7 +59,7 @@ I2C1 使用 PB6/PB7，代码配置 400 kHz；启动时探测 0x68/0x69 地址并
 
 协议关节顺序为 q1 底座、q2 肩、q3 肘、q4 夹爪；固件映射为 q1→A2、q2→A1、q3→A3、q4→A4。状态位 bit0～bit5 按协议定义；bit6～bit7 保留并填 0。设备在 3 秒未收到目标帧或心跳时保持当前输出并置位 bit5。CDC 当前实现收发协议帧；Custom HID 未实现。
 
-**兼容性边界：** 协议将 profile=0 定义为阶跃，但任务书 T2 禁止阶跃。当前固件只接受 profile=1（梯形）和 profile=2（S 曲线）；profile=0 请求不会启动运动。上位机联调时须选择 1 或 2。任务书 T3 要求的限位状态标志与协议 V1.0 的 status 字节定义存在缺口：bit6～bit7 明确保留，当前固件不擅自占用，须由考核方确认扩展方式。
+**兼容性边界：** 协议将 profile=0 定义为阶跃，但任务书 T2 禁止阶跃。当前固件将 profile=0 请求转换为 profile=1（梯形规划），不执行瞬时阶跃；profile=1 为梯形、profile=2 为 S 曲线。任务书 T3 要求的限位状态标志与协议 V1.0 的 status 字节定义存在缺口：bit6～bit7 明确保留，当前固件不擅自占用，须由考核方确认扩展方式。
 
 ## 5. 工具链与构建
 
@@ -87,11 +87,11 @@ cmake --preset Debug
 cmake --build --preset Debug
 ```
 
-截至 2026-12-05，已在独立目录完成 Debug 配置、编译和链接，生成 ELF/HEX/BIN/MAP；本轮 Release 预设干净构建仍待执行。Debug 构建有 7 条来自 HAL/USB 中间件未使用形参的警告，详见 `PROJECT_STATUS.md`。当前 CMakeLists 启用了 `-Wextra`，任务书要求的 `-Wall` 仍需补齐。
+截至 2026-12-05，本轮 STM32CubeIDE Debug Clean Build 通过（0 errors、0 warnings）；Release 配置构建日志通过（0 errors、0 warnings）。Release 可留存日志为增量构建；Clean 后 IDE 曾自动触发构建，但未单独留存该次完整日志。Release arm-none-eabi-size 输出 text=29,880 B、data=488 B、bss=7,384 B（Flash text+data=30,368 B，RAM data+bss=7,872 B）。CMakeLists.txt 已启用 `-Wall` 与 `-Wextra`。
 
 ## 6. 当前验收状态与交付索引
 
-基础板级调试、A1～A3 可行性测试、MPU6050 基础测试和 CMake Debug 构建已有记录；T1/T2 量化指标、T3 物理回零与限位状态上报、T4 拔线恢复、T5a 长时间稳定性及上位机完整联调尚未全部验收。
+基础板级调试、A1～A3 可行性测试、MPU6050 基础测试、Debug Clean Build、Release 构建、Release 固件下载校验及启动观察已有记录；T1/T2 量化指标、T3 物理回零与限位状态上报、T4 拔线恢复、T5a 长时间稳定性及上位机完整联调尚未全部验收。
 
 - [项目状态](PROJECT_STATUS.md)
 - [任务书验收清单](ACCEPTANCE_CHECKLIST.md)
