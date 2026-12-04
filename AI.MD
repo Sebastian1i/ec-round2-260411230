@@ -179,3 +179,23 @@ Commit Hash 在提交完成后回填，并与 Git 历史记录对应。
 - 对应 Git 基线：dbd28c9；正式标签：v2.0.0。
 - 人工工作：项目负责人执行 Debug 清理构建、Release 构建、ST-Link 下载并观察启动情况。
 - 未完成验证：上位机 20 Hz 连续目标测试、PWM 量化、200 Hz 实际调度、限位状态上报、MPU 拔线故障恢复、USB 长时间稳定性及安全电源实测。
+
+
+### 记录 012：V2.0 发布后文档状态一致性修订
+
+- 日期：2026-12-05
+- 涉及文件或模块：AI.MD、ACCEPTANCE_CHECKLIST.md、PROJECT_STATUS.md、README.md、RELEASE_NOTES_V2.0_FINAL.md、DESIGN_DESCRIPTION.md、DEMO_AND_ACCEPTANCE_RECORD.md、PURCHASE_AND_COSTS.md。
+- 用途：将最终 Debug/Release 构建日志、Release 下载校验和启动观察结果同步到验收及状态文档；修正 profile=0 实际映射为梯形规划的描述；修正演示记录中 A4 PWM 范围；整理采购清单 Markdown 格式；明确尚未完成的量化验收、协议联调和供电安全核验。
+- 是否采用：已更新 GitHub main 分支；未修改固件源代码。
+- 验证方式：逐份重新读取 GitHub main 文件，检查旧的“Release 待执行”“profile=0 不启动”等过时表述；保留未实测项目为待验证，不将下载成功等同于全部功能验收。
+- 对应文档提交：
+  - 采购清单：b9e4045
+  - 验收清单：997b7f8
+  - README：e0e2f3c
+  - 发布说明：69d1776
+  - 设计说明：996fe1f
+  - 演示与验收记录：d8e5d88
+  - 项目状态：83aa9cf
+  - AI 使用记录前序修订：840fb05
+- 人工工作：项目负责人提供构建、下载和启动观察结果；AI 协助整理文档，项目负责人仍须对实际采购、硬件状态和考核结果负责。
+- 边界：本轮仅修改文档，不修改固件；v2.0.0 标签保持指向 dbd28c9 的发布快照，后续文档一致性修订位于 main 分支。
