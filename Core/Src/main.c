@@ -535,7 +535,11 @@ void Robot_Update_Motion(void)
         return;
     }
 
-    if (target_command_ready)
+    /*
+     * 运动过程中允许接收新的 0x20 目标，但只保留最新一组。
+     * 当前轨迹完成后再启动下一段，避免中途重置速度规划造成跳变。
+     */
+    if (target_command_ready && !motion_active)
     {
         target_command_ready = 0;
         Robot_Start_Motion(target_duration, target_profile);
@@ -799,8 +803,6 @@ static void Robot_Process_Protocol(void)
                 protocol_error == 0 &&
                 mpu_motion_permit == 1 &&
                 pwm_started == 1 &&
-                motion_active == 0 &&
-                target_command_ready == 0 &&
                 (robot_mode == 0 || robot_mode == 1))
             {
                 Robot_Clear_Limit_Flags();
