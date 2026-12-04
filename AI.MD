@@ -97,3 +97,14 @@ AI: 使用 ChatGPT（GPT-6）辅助完成的具体工作
 Verified: 项目负责人实际执行的验证方式
 
 Commit Hash 在提交完成后回填，并与 Git 历史记录对应。
+
+### 记录 006：V2.0 Beta 后续代码整合与文档更新
+
+- 日期：2026-12-04
+- 涉及文件或模块：`Core/Src/main.c`、`Core/Src/robot_control.c`、`USB_DEVICE/App/usbd_cdc_if.c`、`STM32_4DOF_RobotArm.ioc`、README、PROJECT_STATUS、DESIGN_DESCRIPTION、POWER_AND_INTERFACE_SAFETY、ACCEPTANCE_CHECKLIST、版本说明。
+- 用途：在用户提供的完整工程快照上进行静态代码审查，修正运动 profile 限制、速度时长下限、心跳超时逻辑、PWM 启动门控、USB RX 环形缓冲区并发访问，并同步项目文档。
+- 是否采用：本轮修改已写入交付候选工程，须由项目负责人审查。
+- 验证方式：使用主机 GCC 和工程 HAL/CMSIS 头文件对 5 个修改后的 C 文件执行语法检查（`-fsyntax-only`），通过；另需在项目目标环境使用 ARM GNU 工具链进行完整构建。
+- 构建/下载/实机状态：本轮未执行 ARM GCC 目标构建、未下载、未进行实机测试。
+- 对应 Commit：尚未提交。
+- 人工工作：项目负责人提供当前工程压缩包并负责后续审查、目标构建、下载和实机验收。

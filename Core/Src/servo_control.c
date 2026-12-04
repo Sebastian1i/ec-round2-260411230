@@ -1,4 +1,3 @@
-
 #include "servo_control.h"
 #include <string.h>
 
@@ -31,14 +30,22 @@ void Servo_Control_Init(void)
 HAL_StatusTypeDef Servo_Set_Config(Servo_ID_t id, Servo_Config_t config)
 {
     if (id >= SERVO_COUNT)
+    {
         return HAL_ERROR;
+    }
 
-    if (config.min_pulse >= config.max_pulse)
+    if (config.min_pulse < 500 ||
+        config.max_pulse > 2500 ||
+        config.min_pulse >= config.max_pulse)
+    {
         return HAL_ERROR;
+    }
 
     if (config.center_pulse < config.min_pulse ||
         config.center_pulse > config.max_pulse)
+    {
         return HAL_ERROR;
+    }
 
     servo_configs[id] = config;
 
@@ -48,14 +55,22 @@ HAL_StatusTypeDef Servo_Set_Config(Servo_ID_t id, Servo_Config_t config)
 HAL_StatusTypeDef Servo_Set_Pulse(Servo_ID_t id, uint16_t pulse)
 {
     if (id >= SERVO_COUNT)
+    {
         return HAL_ERROR;
+    }
 
     if (servo_configs[id].max_pulse == 0)
+    {
         return HAL_ERROR;
+    }
 
     if (pulse < servo_configs[id].min_pulse ||
-        pulse > servo_configs[id].max_pulse)
+        pulse > servo_configs[id].max_pulse ||
+        pulse < 500 ||
+        pulse > 2500)
+    {
         return HAL_ERROR;
+    }
 
     __HAL_TIM_SET_COMPARE(&htim2, servo_channels[id], pulse);
 
@@ -67,7 +82,9 @@ Servo_Config_t Servo_Get_Config(Servo_ID_t id)
     Servo_Config_t empty_config = {0};
 
     if (id >= SERVO_COUNT)
+    {
         return empty_config;
+    }
 
     return servo_configs[id];
 }
@@ -77,16 +94,26 @@ uint8_t Servo_Set_Angle_Config(
     Servo_Angle_Config_t config)
 {
     if (id >= SERVO_COUNT)
+    {
         return 0;
+    }
 
-    if (config.min_angle >= config.max_angle)
+    if (config.min_angle >= config.max_angle ||
+        config.min_pulse >= config.max_pulse)
+    {
         return 0;
+    }
 
-    if (config.min_pulse >= config.max_pulse)
+    if (config.min_pulse < 500 ||
+        config.max_pulse > 2500)
+    {
         return 0;
+    }
 
-    if (config.min_pulse < 500 || config.max_pulse > 2500)
+    if (config.reverse > 1)
+    {
         return 0;
+    }
 
     angle_configs[id] = config;
     angle_config_valid[id] = 1;
@@ -99,14 +126,15 @@ uint8_t Servo_Set_Angle_Config(
     return 1;
 }
 
-
-/* 按配置限制目标角度，并记录越界关节 */
+/* 按软件限位约束目标角度，并记录越界关节 */
 int16_t Servo_Clamp_Angle(Servo_ID_t id, int16_t angle)
 {
     Servo_Angle_Config_t *config;
 
     if (id >= SERVO_COUNT || !angle_config_valid[id])
+    {
         return angle;
+    }
 
     config = &angle_configs[id];
 
@@ -125,6 +153,7 @@ int16_t Servo_Clamp_Angle(Servo_ID_t id, int16_t angle)
     return angle;
 }
 
+/* 根据角度配置计算脉宽并输出 */
 uint8_t Servo_Set_Angle(Servo_ID_t id, int16_t angle)
 {
     Servo_Angle_Config_t *config;
@@ -133,26 +162,44 @@ uint8_t Servo_Set_Angle(Servo_ID_t id, int16_t angle)
     int32_t pulse_range;
 
     if (id >= SERVO_COUNT || !angle_config_valid[id])
+    {
         return 0;
+    }
 
     config = &angle_configs[id];
 
     angle = Servo_Clamp_Angle(id, angle);
 
-    angle_range = config->max_angle - config->min_angle;
-    pulse_range = config->max_pulse - config->min_pulse;
+    angle_range = (int32_t)config->max_angle -
+                  (int32_t)config->min_angle;
+
+    pulse_range = (int32_t)config->max_pulse -
+                  (int32_t)config->min_pulse;
+
+    if (angle_range <= 0 || pulse_range <= 0)
+    {
+        return 0;
+    }
 
     if (config->reverse)
     {
-        pulse = config->max_pulse -
-                (int32_t)(angle - config->min_angle) *
-                pulse_range / angle_range;
+        pulse = (int32_t)config->max_pulse -
+                ((int32_t)(angle - config->min_angle) *
+                 pulse_range / angle_range);
     }
     else
     {
-        pulse = config->min_pulse +
-                (int32_t)(angle - config->min_angle) *
-                pulse_range / angle_range;
+        pulse = (int32_t)config->min_pulse +
+                ((int32_t)(angle - config->min_angle) *
+                 pulse_range / angle_range);
+    }
+
+    if (pulse < config->min_pulse ||
+        pulse > config->max_pulse ||
+        pulse < 500 ||
+        pulse > 2500)
+    {
+        return 0;
     }
 
     return Servo_Set_Pulse(id, (uint16_t)pulse) == HAL_OK;
